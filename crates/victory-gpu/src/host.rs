@@ -648,23 +648,20 @@ fn sweep() {
 static WINDOW_FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 fn run_sweep_bg(mode: u8) {
-    // While Alt+Tabbed away, keep resident VRAM textures/windows hot unless
-    // system commit is genuinely critical, so returning to the game is instant.
+    // While Alt+Tabbed away, still trim upload pools, snapshot pools, staging
+    // buffers, and idle shadows so Shared RAM never balloons into pagefile swap;
+    // only defer optional VRAM texture eviction when VRAM is below 85% and not pressured.
     let focused = WINDOW_FOCUSED.load(Ordering::Relaxed);
     let critical = crate::residency::critical_commit();
-    if !focused && !critical {
-        return;
-    }
+    let memory = host().and_then(|h| h.video_memory());
+    let vram_high = memory.is_some_and(|[budget, used, ..]| {
+        budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 85
+    });
     let mut trimmed = false;
-    if mode & 1 != 0 {
-        let memory = host().and_then(|h| h.video_memory());
-        if memory.is_some_and(|[budget, used, ..]| {
-            budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 88
-        }) {
-            crate::resource::let_go_idle();
-            crate::pool::room(memory);
-            trimmed = true;
-        }
+    if mode & 1 != 0 && (vram_high || critical) {
+        crate::resource::let_go_idle();
+        crate::pool::room(memory);
+        trimmed = true;
     }
     if mode & 2 == 0 {
         return;
@@ -682,7 +679,7 @@ fn run_sweep_bg(mode: u8) {
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
-    if !trimmed {
+    if !trimmed && (focused || vram_high || critical || crate::residency::pressured()) {
         crate::resource::let_go_idle();
     }
     let vram = host().and_then(|h| h.video_memory());
@@ -6761,17 +6758,31 @@ impl Host {
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            let mut last_key: usize = 0;
+            let mut last_span: (usize, usize) = (usize::MAX, 0);
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len) = step
                         && shadow.asked_ahead()
                     {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        let end = *address + *len;
+                        if key == last_key {
+                            last_span = (last_span.0.min(*address), last_span.1.max(end));
+                        } else {
+                            if last_key != 0 {
+                                let prev = spans.entry(last_key).or_insert(last_span);
+                                *prev = (prev.0.min(last_span.0), prev.1.max(last_span.1));
+                            }
+                            last_key = key;
+                            last_span = (*address, end);
+                        }
                     }
                 }
+            }
+            if last_key != 0 {
+                let prev = spans.entry(last_key).or_insert(last_span);
+                *prev = (prev.0.min(last_span.0), prev.1.max(last_span.1));
             }
             let ranges: Vec<(usize, usize)> = spans.into_values().collect();
             #[cfg(feature = "diagnostics")]
@@ -9404,27 +9415,52 @@ struct ListFront {
 }
 
 /// A list's steps as [`front_spans`] takes them, folded per copy
-/// ([`ListFront`]).
+/// ([`ListFront`]) in a single pass with one `ByCopy` table and a `last` cache.
 fn list_front(steps: &[Step], textures: bool) -> ListFront {
     let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
-    let mut refreshed: ByCopy<()> = ByCopy::default();
-    let touches = steps.iter().filter_map(|step| match step {
-        Step::Refresh(shadow, from, len) => {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            if refreshed.insert(key, ()).is_none() {
-                shadows.push((key, shadow.clone()));
+    let mut at: ByCopy<usize> = ByCopy::default();
+    let mut copies: Vec<(usize, usize, usize, bool)> = Vec::new();
+    let mut last = usize::MAX;
+    for step in steps {
+        match step {
+            Step::Refresh(shadow, from, len) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let to = *from + *len;
+                let i = if copies.get(last).is_some_and(|c| c.0 == key) {
+                    last
+                } else {
+                    *at.entry(key).or_insert_with(|| {
+                        shadows.push((key, shadow.clone()));
+                        copies.push((key, usize::MAX, 0, false));
+                        copies.len() - 1
+                    })
+                };
+                last = i;
+                let c = &mut copies[i];
+                if !c.3 {
+                    (c.1, c.2) = (c.1.min(*from), c.2.max(to));
+                }
             }
-            Some(Touch::Refresh(key, *from, *from + *len))
+            Step::GpuWrite(shadow, ..) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let i = if copies.get(last).is_some_and(|c| c.0 == key) {
+                    last
+                } else {
+                    *at.entry(key).or_insert_with(|| {
+                        copies.push((key, usize::MAX, 0, false));
+                        copies.len() - 1
+                    })
+                };
+                last = i;
+                copies[i].3 = true;
+            }
+            Step::Texture(upload) if textures => {
+                staged.push(upload.staging.clone());
+            }
+            _ => {}
         }
-        Step::GpuWrite(shadow, ..) => Some(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-        Step::Texture(upload) if textures => {
-            staged.push(upload.staging.clone());
-            None
-        }
-        _ => None,
-    });
-    let copies = fold_touches(touches);
+    }
     ListFront {
         copies,
         shadows,
@@ -9933,7 +9969,7 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
-        let ahead = spans.len() > 1;
+        let ahead = spans.len() > 1 && !crate::watch::once_kept();
         if ahead {
             let ranges: Vec<(usize, usize)> = spans
                 .iter()
@@ -10122,7 +10158,7 @@ impl Batch {
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = self.refreshes.len() > 1 && !crate::watch::once_kept();
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self

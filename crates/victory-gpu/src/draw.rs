@@ -736,7 +736,7 @@ pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Passes after which every buffer slot of the heap was looked at again.
-const HEAP_ROUND: u64 = 16;
+const HEAP_ROUND: u64 = 32;
 
 /// Whether the slots looked at again for no write are a part of them at
 /// every pass, each slot at every sixteenth (`VICTORY_HEAP_SPREAD=0`: all of
@@ -2908,8 +2908,6 @@ impl State {
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
         }
-        let bake = bake_ms > 0
-            && p.stages.iter().any(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
@@ -2923,7 +2921,11 @@ impl State {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
         let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
-        let budget = if bake && left > 0 {
+        let bake = left > 0
+            && p.stages
+                .iter()
+                .any(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+        let budget = if bake {
             // What a bake may read must be there now: up to 2 GiB.
             (left, 2 << 30)
         } else if first && early_ms > 0 {
@@ -4496,9 +4498,11 @@ impl State {
                 continue;
             }
             // The table and what its entries hold (record words). Cache up to
-            // 64 records on the stack so the population loop avoids re-reading
-            // title memory on a `fresh_tables` miss.
-            let mut cached_words = [[0u32; 3]; 64];
+            // 64 records on the stack (uninitialized until written for `0..n`)
+            // so the population loop avoids re-reading title memory on a
+            // `fresh_tables` miss without 768 B/call stack zeroing.
+            let mut cached_words = [std::mem::MaybeUninit::<[u32; 3]>::uninit(); 64];
+            let cached_len = (n as usize).min(64);
             let key = {
                 let _p2_thash = crate::phase2_prof::span(crate::phase2_prof::t::TBL_HASH);
                 let mut h = RecordHash::default();
@@ -4506,8 +4510,8 @@ impl State {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     let w = unsafe { (at as *const [u32; 3]).read_unaligned() };
-                    if (k as usize) < 64 {
-                        cached_words[k as usize] = w;
+                    if (k as usize) < cached_len {
+                        cached_words[k as usize].write(w);
                     }
                     h.add(w);
                 }
@@ -4536,8 +4540,9 @@ impl State {
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let k = u.table_offset_dwords / 8;
-                    let w = if (k as usize) < 64 && u.table_offset_dwords.is_multiple_of(8) {
-                        cached_words[k as usize]
+                    let w = if (k as usize) < cached_len && u.table_offset_dwords.is_multiple_of(8) {
+                        // SAFETY: initialized for all `k < cached_len` in the hash loop above.
+                        unsafe { cached_words[k as usize].assume_init() }
                     } else {
                         // SAFETY: a descriptor slot in title memory.
                         unsafe { ((table + u64::from(u.table_offset_dwords) * 4) as *const [u32; 3]).read_unaligned() }
@@ -4567,8 +4572,9 @@ impl State {
                     if group.entry(k).is_some() {
                         continue;
                     }
-                    let w = if (k as usize) < 64 {
-                        cached_words[k as usize]
+                    let w = if (k as usize) < cached_len {
+                        // SAFETY: initialized for all `k < cached_len` in the hash loop above.
+                        unsafe { cached_words[k as usize].assume_init() }
                     } else {
                         // SAFETY: a descriptor slot in title memory.
                         unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
@@ -4622,7 +4628,7 @@ impl State {
                     made.push((slot, u32::MAX));
                     continue;
                 };
-                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Few::default() });
                 first
             };
             // The title's own slots of this table: what the draw reads of
@@ -4656,8 +4662,9 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
-                let words = if (k as usize) < 64 {
-                    cached_words[k as usize]
+                let words = if (k as usize) < cached_len {
+                    // SAFETY: initialized for all `k < cached_len` in the hash loop above.
+                    unsafe { cached_words[k as usize].assume_init() }
                 } else {
                     // SAFETY: a descriptor slot in title memory.
                     unsafe { ((table + u64::from(k) * 32) as *const [u32; 3]).read_unaligned() }
@@ -5670,6 +5677,10 @@ impl<T: Copy, const N: usize> Few<T, N> {
             self.many.push(what);
         }
     }
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        self.many.clear();
+    }
 }
 
 impl<T, const N: usize> std::ops::Deref for Few<T, N> {
@@ -5693,7 +5704,7 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
-    ready: Vec<((usize, usize, bool, usize), bool)>,
+    ready: Few<((usize, usize, bool, usize), bool), 4>,
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -5709,6 +5720,7 @@ fn ready_once() -> bool {
 struct RecordHash(u64);
 
 impl RecordHash {
+    #[inline(always)]
     fn add(&mut self, [a, b, c]: [u32; 3]) {
         let fold = |x: u64, y: u64| {
             let p = u128::from(x) * u128::from(y);

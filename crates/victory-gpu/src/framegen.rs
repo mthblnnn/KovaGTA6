@@ -843,10 +843,11 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     // (A number of the passes' own, one after the other as FFX wants them,
     // under the state's lock. Which present a pass is for is known when its
     // list is submitted: [`submitted_prepare`].)
-    // Sanitize frame_time_ms and force history reset after large frame stalls
-    // (>= 100 ms) so stale optical-flow / MV history never smears across a hitch.
+    // Sanitize frame_time_ms and force history reset only after true large stalls
+    // (>= 250 ms, e.g. Alt-Tab / loading pauses) so normal streaming hitches do not
+    // drop FSR 3.1 pacing and create 1% low sawtooths.
     let raw_dt = inputs.frame_time_ms;
-    let stall_reset = !raw_dt.is_finite() || raw_dt <= 0.0 || raw_dt >= 100.0;
+    let stall_reset = !raw_dt.is_finite() || raw_dt <= 0.0 || raw_dt >= 250.0;
     let clamped_dt = if raw_dt.is_finite() { raw_dt.clamp(1.0, 100.0) } else { 33.333 };
     let do_reset = inputs.reset || stall_reset;
     let frame = PREPARE_ID.load(Relaxed) + 1;

@@ -280,13 +280,25 @@ pub fn use_console_timers() {
 /// `VICTORY_PROCESS_PRIORITY=normal`: as it was started.
 #[cfg(windows)]
 fn ahead_of_other_programs() {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass};
-    if std::env::var_os("VICTORY_PROCESS_PRIORITY").is_some_and(|v| v == "normal" || v == "0") {
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass,
+    };
+    let val = std::env::var("VICTORY_PROCESS_PRIORITY").unwrap_or_default();
+    if val == "normal" || val == "0" {
         return;
     }
+    let class = if val.eq_ignore_ascii_case("above_normal") {
+        ABOVE_NORMAL_PRIORITY_CLASS
+    } else {
+        HIGH_PRIORITY_CLASS
+    };
     // SAFETY: a plain process setting.
-    let set = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) } != 0;
-    tracing::info!(set, "the process runs at high priority (VICTORY_PROCESS_PRIORITY=normal: not)");
+    let set = unsafe { SetPriorityClass(GetCurrentProcess(), class) } != 0;
+    tracing::info!(
+        set,
+        above_normal = (class == ABOVE_NORMAL_PRIORITY_CLASS),
+        "the process runs at elevated priority (VICTORY_PROCESS_PRIORITY=normal: not)"
+    );
 }
 
 #[cfg(test)]

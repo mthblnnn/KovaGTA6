@@ -3670,6 +3670,7 @@ pub(crate) fn let_go_idle() {
         }
         if !removed.is_empty() {
             LOOSE_CHANGED.fetch_add(1, Ordering::Release);
+            SHADOW_REMOVED.fetch_add(1, Ordering::Release);
         }
         removed
     };
@@ -5938,16 +5939,25 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
     );
 }
 
+/// Bumped ONLY when an existing shadow is removed, replaced, or evicted
+/// (never on pure insertions or read-only lookups), so `ListViews` caches
+/// do not thrash when the game streams in new buffers.
+static SHADOW_REMOVED: AtomicU64 = AtomicU64::new(1);
+
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    if let Some(entry) = buffers().remove(&(start, resource))
+        && entry.shadow.is_some()
+    {
+        SHADOW_REMOVED.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
+    crate::phase2_prof::read_rw(crate::phase2_prof::lock::L_BUFFERS_R, &BUFFERS)
         .range(..=(address, usize::MAX))
         .rev()
         .take(64)
@@ -5985,6 +5995,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     let n = gone.len() as u64;
+    if n > 0 {
+        SHADOW_REMOVED.fetch_add(1, Ordering::Release);
+    }
     for shadow in gone {
         crate::host::retire(shadow);
     }
@@ -6632,6 +6645,15 @@ pub(crate) fn generation() -> u64 {
         .wrapping_add(EXACT_EVICTED.load(Ordering::Acquire))
 }
 
+/// Generation counter that bumps ONLY on shadow removal/replacement/eviction
+/// (never on pure buffer/window insertions), used by per-frame `ListViews`.
+#[inline]
+pub(crate) fn removed_generation() -> u64 {
+    SHADOW_REMOVED
+        .load(Ordering::Acquire)
+        .wrapping_add(EXACT_EVICTED.load(Ordering::Acquire))
+}
+
 static EXACT: RwLock<BTreeMap<(u64, u64), (Arc<Shadow>, AtomicU64)>> = RwLock::new(BTreeMap::new());
 
 /// The askings of [`exact`] so far (its clock for "not asked for lately").
@@ -6914,7 +6936,7 @@ mod window_tests {
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
+    let mut all: Vec<(u64, u64, u64)> = crate::phase2_prof::read_rw(crate::phase2_prof::lock::L_BUFFERS_R, &BUFFERS)
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();

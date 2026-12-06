@@ -875,15 +875,18 @@ fn auto_a_after_preload() -> bool {
 /// vehicle boarding (Y), and drives/runs across the map so every benchmark
 /// tests real dynamic streaming & camera motion rather than a static frame.
 fn auto_move_pad() -> Option<PadState> {
-    static ENABLED: LazyLock<Option<Option<std::path::PathBuf>>> = LazyLock::new(|| {
-        if std::env::var_os("VICTORY_AUTO_MOVE").is_none_or(|v| v != "1") {
-            return None;
-        }
-        Some(std::env::var_os("VICTORY_AUTO_MOVE_START_FILE").map(std::path::PathBuf::from))
+    static MODE: LazyLock<Option<(bool, Option<std::path::PathBuf>)>> = LazyLock::new(|| {
+        let val = std::env::var("VICTORY_AUTO_MOVE").ok()?;
+        let spin_only = match val.trim() {
+            "1" => false,
+            "spin" | "360" => true,
+            _ => return None,
+        };
+        Some((spin_only, std::env::var_os("VICTORY_AUTO_MOVE_START_FILE").map(std::path::PathBuf::from)))
     });
     static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     static LAST_LOG_SEC: AtomicU64 = AtomicU64::new(0);
-    let start_file = ENABLED.as_ref()?;
+    let (spin_only, start_file) = MODE.as_ref()?;
     let since = match STARTED.get() {
         Some(t) => *t,
         None => {
@@ -899,7 +902,19 @@ fn auto_move_pad() -> Option<PadState> {
     if t <= 0.0 {
         return None;
     }
-    let (phase, pad) = if t < 10.0 {
+    let (phase, pad) = if *spin_only {
+        // Pure stationary 360-degree continuous camera spin (never walks into water).
+        let p = PadState {
+            buttons: 0,
+            left_trigger: 0.0,
+            right_trigger: 0.0,
+            left_x: 0.0,
+            left_y: 0.0,
+            right_x: 0.80,
+            right_y: 0.14 * (t * 0.70).sin(),
+        };
+        ("spin-360", p)
+    } else if t < 10.0 {
         // Phase 1: walk & 360-degree camera sweep in starting area.
         let p = PadState {
             buttons: 0,

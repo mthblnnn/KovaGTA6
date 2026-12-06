@@ -3386,7 +3386,11 @@ impl HostHeap {
             let frame = crate::frame::current();
             let views = match slot.as_mut() {
                 Some(v) => {
-                    if v.frame != frame {
+                    // Persist across a 32-frame epoch (~1s) now that `run_sweep_bg`
+                    // trims upload/staging pools reliably; slashes raw twins from
+                    // ~25k -> ~7.5k and VICTORY_THIN from ~300ms -> ~100ms while
+                    // `is_view_live` + `removed_generation()` guard every hit.
+                    if v.frame / 32 != frame / 32 || v.next_slot + 2 > ListViews::SLOTS {
                         v.frame = frame;
                         v.made.clear();
                         v.next_slot = 0;
@@ -3405,7 +3409,7 @@ impl HostHeap {
                 ptr: v_start + at as usize * v_step,
             };
             let twins = self.twins.get(index as usize).is_some();
-            let cur_shadow_gen = crate::shadow::generation();
+            let cur_shadow_gen = crate::shadow::removed_generation();
             let cur_tex_gen = texture_desc_gen();
             // Fast path: check existing per-frame entry across all 232 lists/frame,
             // enforcing all safety invariants (record liveness, shadow/texture gen,
