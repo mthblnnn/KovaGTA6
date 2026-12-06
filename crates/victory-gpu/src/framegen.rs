@@ -843,12 +843,18 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     // (A number of the passes' own, one after the other as FFX wants them,
     // under the state's lock. Which present a pass is for is known when its
     // list is submitted: [`submitted_prepare`].)
-    // Sanitize frame_time_ms and force history reset only after true large stalls
-    // (>= 250 ms, e.g. Alt-Tab / loading pauses) so normal streaming hitches do not
-    // drop FSR 3.1 pacing and create 1% low sawtooths.
+    // Sanitize frame_time_ms and force history reset on hitches (>= 85 ms) or
+    // sudden frametime spikes (> 2.2x previous frame when >= 55 ms) so FSR 3.1
+    // never blends stale frames into a doubled ("X2") ghosted image.
+    static PREV_DT_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let raw_dt = inputs.frame_time_ms;
-    let stall_reset = !raw_dt.is_finite() || raw_dt <= 0.0 || raw_dt >= 250.0;
-    let clamped_dt = if raw_dt.is_finite() { raw_dt.clamp(1.0, 100.0) } else { 33.333 };
+    let prev_dt = f32::from_bits(PREV_DT_BITS.swap(
+        if raw_dt.is_finite() && raw_dt > 0.0 { raw_dt.to_bits() } else { 33.333f32.to_bits() },
+        Relaxed,
+    ));
+    let spike_reset = prev_dt > 1.0 && raw_dt >= 55.0 && raw_dt > prev_dt * 2.2;
+    let stall_reset = !raw_dt.is_finite() || raw_dt <= 0.0 || raw_dt >= 85.0 || spike_reset;
+    let clamped_dt = if raw_dt.is_finite() { raw_dt.clamp(1.0, 80.0) } else { 33.333 };
     let do_reset = inputs.reset || stall_reset;
     let frame = PREPARE_ID.load(Relaxed) + 1;
     let v1 = ffi::Prepare {

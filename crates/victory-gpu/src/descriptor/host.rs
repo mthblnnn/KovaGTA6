@@ -3390,7 +3390,7 @@ impl HostHeap {
                     // trims upload/staging pools reliably; slashes raw twins from
                     // ~25k -> ~7.5k and VICTORY_THIN from ~300ms -> ~100ms while
                     // `is_view_live` + `removed_generation()` guard every hit.
-                    if v.frame / 32 != frame / 32 || v.next_slot + 2 > ListViews::SLOTS {
+                    if v.frame / 8 != frame / 8 || v.next_slot + 2 > ListViews::SLOTS {
                         v.frame = frame;
                         v.made.clear();
                         v.next_slot = 0;
