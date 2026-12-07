@@ -34,10 +34,10 @@ const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
-/// lists, as before.
-const MOST: u64 = 96 << 20;
+/// lists, as before. 128 MiB balances fast city streaming with 6-core CPU headroom.
+const MOST: u64 = 128 << 20;
 /// Bytes and textures of one submission at most.
-const BATCH: (u64, usize) = (16 << 20, 64);
+const BATCH: (u64, usize) = (24 << 20, 96);
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {

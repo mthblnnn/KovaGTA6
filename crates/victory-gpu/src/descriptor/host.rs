@@ -4477,16 +4477,24 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
-            if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
+            let had_made = kept.is_some();
+            let mut kept_obj = kept.flatten();
+            if !had_made && !self.sampler {
+                if is_texture_view(&view) {
+                    // Never leave a streaming/deferred texture slot as a NULL (0,0,0,0)
+                    // black SRV in the city — bind the neutral stand-in until uploaded.
+                    kept_obj = neutral_for(&view, self.at(index));
+                } else {
+                    null_for(&view, self.at(index));
+                }
             }
-            if kept.is_some() || !self.sampler {
+            if had_made || !self.sampler {
                 self.put(index);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
+            self.twin_made(index, had_made && twinned(&view));
             // `held` (`self.made.lock(index)`) is held exclusively here, so checking
             // `kept_raw` lock-free before locking `self.kept[index]` is race-free.
-            self.keep_locked(index, kept.flatten());
+            self.keep_locked(index, kept_obj);
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);

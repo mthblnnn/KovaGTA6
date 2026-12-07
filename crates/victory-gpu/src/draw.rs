@@ -3221,7 +3221,7 @@ impl State {
         let (per_frame, span) = if !room {
             (per_frame, span.min(std::time::Duration::from_millis(2)))
         } else if catchup && on_time >= 512 {
-            (per_frame * 2, span.saturating_add(std::time::Duration::from_millis(4)).min(std::time::Duration::from_millis(14)))
+            (per_frame * 2, span.saturating_add(std::time::Duration::from_millis(4)).max(span).min(std::time::Duration::from_millis(24)))
         } else {
             (per_frame, span)
         };
