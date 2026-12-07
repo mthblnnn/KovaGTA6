@@ -1402,13 +1402,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     let heap = Shared(heap);
     // What a slot of the title's shows: its copy and range, and whether it is
-    // an unordered view.
+    // an unordered view. (`slots` was already pre-filtered for `copied_tabled`.)
     let look = |index: u32| {
-        // A draw's table's: the draw brings what it reads up to date.
-        if host.copied_tabled(index, frame) {
-            crate::phase2_prof::inc(crate::phase2_prof::c::HBP_SLOTS_SKIP_TABLED);
-            return (None, 0u64, false);
-        }
         let Some(handle) = heap.handle(index) else {
             return (None, 0, false);
         };
@@ -1446,21 +1441,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let _p2_sl = crate::phase2_prof::span(crate::phase2_prof::t::HBP_SLOTS);
         crate::land::each_view(false, parts.len(), &|n| {
             let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
-            // (After each piece while the device lives: a cheap query.)
-            if alive
-                && let Some(why) = crate::descriptor::host::device_removed()
-                && !GONE.swap(true, Ordering::Relaxed)
-            {
-                let last: Vec<String> = parts[n]
-                    .iter()
-                    .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
-                    .map(|s| s.chars().take(200).collect())
-                    .collect();
-                tracing::error!(why, "the host device went while buffer views of the heap were made; perhaps one of: {last:#?}");
-                crate::host::log_removal_context();
-            }
             let _ = found[n].set(looked);
         });
+        if alive
+            && let Some(why) = crate::descriptor::host::device_removed()
+            && !GONE.swap(true, Ordering::Relaxed)
+        {
+            tracing::error!(why, "the host device went while buffer views of the heap were made");
+            crate::host::log_removal_context();
+        }
     }
     for (index, (range, rkey, written)) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         if let Some(ref r) = range
@@ -2459,9 +2448,11 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let fresh = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    let fresh = if u.root == RootType::Table {
+                        made.iter().find(|m| m.0 == u.slot)
+                    } else {
+                        None
+                    };
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
@@ -4700,7 +4691,7 @@ impl State {
                 // A view this list has made before: its descriptor copied in a
                 // coalesced batch, and nothing more if nothing changed since.
                 let used = group.entry(k);
-                let is_selected = used.is_none() && selected.binary_search(&k).is_ok();
+                let is_selected = used.is_none() && !selected.is_empty() && selected.binary_search(&k).is_ok();
                 if list_views
                     && words[0] == crate::descriptor::VIEW_TAG
                     && let Some((mut listed, listed_view_opt)) = {
